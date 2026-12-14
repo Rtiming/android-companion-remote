@@ -1,0 +1,25 @@
+{
+  "schema_version": "rtime.module/v1alpha1",
+  "id": "device.commands",
+  "version": "0.2.0-internal",
+  "layer": "adapter",
+  "status": "spike",
+  "extension_tier": "signed_app_release",
+  "runtime": ["android", "jvm"],
+  "distribution": {"internal": "allowed", "admin_bridge": "allowed", "store": "forbidden"},
+  "provides": ["device.files.query.v1", "device.files.action.v1", "device.recordings.query.v1", "device.recordings.action.v1", "device.diagnostics.query.v1"],
+  "requires": [],
+  "subscribes": [],
+  "android": {"permissions": [], "foreground_service_types": []},
+  "data": {
+    "sensitivity": "recording-audio",
+    "landing_zone": "手机共享存储显式目录只读查询和原件下载，公开录音app_rec/Rtime显式新副本，Download/Rtime显式文件写入，录音App私有导入队列；应用/认证配置元信息及手机端脱敏异常仅中继有界内存，原始错误日志不传出手机",
+    "schema_ref": "apps/rtime-mobile/modules/adapter/device-commands/MODULE.md",
+    "readable_by": ["owner"],
+    "upload_channel": "已授权HTTPS远控与同签名Provider；录音成品沿既有上传端点",
+    "gate": "owner-approved",
+    "owner_approval_ref": "apps/rtime-mobile/modules/adapter/device-commands/MODULE.md",
+    "local_retention": "原件不删；接收临时文件最多16MiB每任务，最多4个未完成任务；完成需摘要一致"
+  },
+  "on_missing_requirement": "refuse_start"
+}

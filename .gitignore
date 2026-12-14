@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Build output, signing material and dependency caches stay outside Git.
+build/
+out/
+*.apk
+*.aab
+*.p12
+*.jks
+*.keystore
+signing/
+dependencies/
+
+# Local runtime state and credentials (relay config, operator tokens, client bindings).
+.local/
+*.sqlite3
+operator*.json
+client.json
+relay.json
+connection-bootstrap.json
+
+# Editors and OS
+.idea/
+.vscode/
+.DS_Store

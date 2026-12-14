@@ -1,0 +1,482 @@
+{
+  "schema_version": 1,
+  "commands": [
+    {
+      "id": "diagnose",
+      "group": "diagnostics",
+      "title": "系统诊断",
+      "description": "查看系统、存储、电源与命令授权状态。",
+      "example": "rtime-phone diagnose",
+      "capabilities": [
+        "device.diagnostics"
+      ],
+      "interface": "background",
+      "requires": [],
+      "minimum_remote_code": 9,
+      "minimum_recording_code": 0
+    },
+    {
+      "id": "logs",
+      "group": "diagnostics",
+      "title": "应用诊断日志",
+      "description": "读取两个自有应用最近的有界警告日志。",
+      "example": "rtime-phone logs",
+      "capabilities": [
+        "device.logs"
+      ],
+      "interface": "background",
+      "requires": [
+        "admin"
+      ],
+      "minimum_remote_code": 9,
+      "minimum_recording_code": 0
+    },
+    {
+      "id": "inspect",
+      "group": "diagnostics",
+      "title": "应用状态",
+      "description": "读取指定应用的版本、更新时间、启用状态与认证服务声明。",
+      "example": "rtime-phone inspect com.miui.passwords",
+      "capabilities": [
+        "device.app_info"
+      ],
+      "interface": "background",
+      "requires": [],
+      "minimum_remote_code": 14,
+      "minimum_recording_code": 0
+    },
+    {
+      "id": "auth-status",
+      "group": "diagnostics",
+      "title": "认证服务配置",
+      "description": "只读默认自动填充、已启用和首选通行密钥服务配置；不读取密钥内容。",
+      "example": "rtime-phone auth-status",
+      "capabilities": [
+        "device.auth_status"
+      ],
+      "interface": "background",
+      "requires": [],
+      "minimum_remote_code": 14,
+      "minimum_recording_code": 0
+    },
+    {
+      "id": "crashes",
+      "group": "diagnostics",
+      "title": "应用近期异常",
+      "description": "提取指定应用最近10分钟有限日志内的异常类型和调用位置；不返回原始消息。",
+      "example": "rtime-phone crashes com.miui.passwords",
+      "capabilities": [
+        "device.app_crashes"
+      ],
+      "interface": "background",
+      "requires": [
+        "admin"
+      ],
+      "minimum_remote_code": 14,
+      "minimum_recording_code": 0
+    },
+    {
+      "id": "recordings list",
+      "group": "recordings",
+      "title": "选择录音",
+      "description": "列出公开录音目录，按列表编号选择；系统录音机私有目录仍需分享。",
+      "example": "rtime-phone recordings list",
+      "capabilities": [
+        "recording.library"
+      ],
+      "interface": "background",
+      "requires": [
+        "admin"
+      ],
+      "minimum_remote_code": 9,
+      "minimum_recording_code": 0
+    },
+    {
+      "id": "recordings upload",
+      "group": "recordings",
+      "title": "回传所选录音",
+      "description": "用原列表编号和列表ID回传，保留手机原件；写操作需确认。",
+      "example": "rtime-phone recordings upload --index 1 --list-id <列表ID> --approve",
+      "capabilities": [
+        "recording.upload"
+      ],
+      "interface": "background",
+      "requires": [
+        "admin"
+      ],
+      "minimum_remote_code": 9,
+      "minimum_recording_code": 6
+    },
+    {
+      "id": "recordings queue",
+      "group": "recordings",
+      "title": "查看传输进度",
+      "description": "查看已导入录音、上传状态和校验回执。",
+      "example": "rtime-phone recordings queue",
+      "capabilities": [
+        "recording.queue"
+      ],
+      "interface": "background",
+      "requires": [],
+      "minimum_remote_code": 9,
+      "minimum_recording_code": 6
+    },
+    {
+      "id": "recordings pause",
+      "group": "recordings",
+      "title": "暂停传输",
+      "description": "暂停持久队列，保留文件与已有进度；写操作需确认。",
+      "example": "rtime-phone recordings pause --approve",
+      "capabilities": [
+        "recording.pause"
+      ],
+      "interface": "background",
+      "requires": [],
+      "minimum_remote_code": 9,
+      "minimum_recording_code": 6
+    },
+    {
+      "id": "recordings retry",
+      "group": "recordings",
+      "title": "继续传输",
+      "description": "恢复原有队列和有限次数的网络重试；写操作需确认。",
+      "example": "rtime-phone recordings retry --approve",
+      "capabilities": [
+        "recording.retry"
+      ],
+      "interface": "background",
+      "requires": [],
+      "minimum_remote_code": 9,
+      "minimum_recording_code": 6
+    },
+    {
+      "id": "files list",
+      "group": "files",
+      "title": "浏览共享文件",
+      "description": "按路径浏览共享存储、相机和录音；支持类型、日期筛选与完整分页。共享存储需要远控0.9。",
+      "example": "rtime-phone files list --root camera --kind images --all-pages",
+      "capabilities": [
+        "files.list"
+      ],
+      "interface": "background",
+      "requires": [
+        "admin"
+      ],
+      "minimum_remote_code": 9,
+      "minimum_recording_code": 0
+    },
+    {
+      "id": "files pull",
+      "group": "files",
+      "title": "取回文件",
+      "description": "绑定原列表版本，校验源文件前后SHA、分块与本地原件；不覆盖已有文件。",
+      "example": "rtime-phone files pull --index 1 --list-id <列表ID> --out <新文件路径>",
+      "capabilities": [
+        "files.stat",
+        "files.read"
+      ],
+      "interface": "background",
+      "requires": [
+        "admin"
+      ],
+      "minimum_remote_code": 9,
+      "minimum_recording_code": 0
+    },
+    {
+      "id": "files push",
+      "group": "files",
+      "title": "发送文件到手机",
+      "description": "单文件不超过16MiB，仅写入Download/Rtime；不覆盖原件，需确认。",
+      "example": "rtime-phone files push <文件路径> --approve",
+      "capabilities": [
+        "files.write"
+      ],
+      "interface": "background",
+      "requires": [
+        "admin"
+      ],
+      "minimum_remote_code": 9,
+      "minimum_recording_code": 0
+    },
+    {
+      "id": "update",
+      "group": "updates",
+      "title": "后台更新",
+      "description": "更新录音或远控两个自有应用。远控自更新会暂时断开连接；缺少命令授权时提示处理。",
+      "example": "rtime-phone update --app remote --approve --wait 180",
+      "capabilities": [
+        "app.update_check",
+        "app.update_status",
+        "app.update_silent",
+        "app.update_resume",
+        "app.update_cancel"
+      ],
+      "interface": "background",
+      "requires": [
+        "admin"
+      ],
+      "minimum_remote_code": 10,
+      "minimum_recording_code": 0
+    },
+    {
+      "id": "apps",
+      "group": "apps",
+      "title": "已授权应用列表",
+      "description": "通过界面授权列出当前允许范围内可启动的应用。",
+      "example": "rtime-phone apps",
+      "capabilities": [
+        "app.list"
+      ],
+      "interface": "background",
+      "requires": [],
+      "minimum_remote_code": 16,
+      "minimum_recording_code": 0
+    },
+    {
+      "id": "open",
+      "group": "apps",
+      "title": "打开应用",
+      "description": "通过界面授权打开指定应用，并观察实际前台结果；需确认。",
+      "example": "rtime-phone open site.rtime.mobile --approve",
+      "capabilities": [
+        "app.launch"
+      ],
+      "interface": "foreground",
+      "requires": [],
+      "minimum_remote_code": 16,
+      "minimum_recording_code": 0
+    },
+    {
+      "id": "key",
+      "group": "apps",
+      "title": "系统按键",
+      "description": "返回、主页或最近任务；使用界面授权，需确认。",
+      "example": "rtime-phone key HOME --package site.rtime.mobile --approve",
+      "capabilities": [
+        "ui.back",
+        "ui.home",
+        "ui.global"
+      ],
+      "interface": "foreground",
+      "requires": [],
+      "minimum_remote_code": 16,
+      "minimum_recording_code": 0
+    },
+    {
+      "id": "files stage-recording",
+      "group": "files",
+      "title": "准备录音样本",
+      "description": "把已选择的共享收件箱音频复制到自有录音子目录，最多16MiB，不覆盖原件。",
+      "example": "rtime-phone files stage-recording --index 1 --list-id <列表ID> --approve",
+      "capabilities": [
+        "files.recording_copy"
+      ],
+      "interface": "background",
+      "requires": [
+        "admin"
+      ],
+      "minimum_remote_code": 12,
+      "minimum_recording_code": 0
+    },
+    {
+      "id": "recordings sync",
+      "group": "recordings",
+      "title": "静默回收新增录音",
+      "description": "检查已授权文件夹、重试原队列并等待完整校验；保留暂停状态，不补传历史。",
+      "example": "rtime-phone recordings sync --approve --wait 180",
+      "capabilities": [
+        "recording.queue",
+        "recording.check"
+      ],
+      "interface": "background",
+      "requires": [],
+      "minimum_remote_code": 12,
+      "minimum_recording_code": 10
+    },
+    {
+      "id": "dev ready",
+      "group": "diagnostics",
+      "title": "一键准备手机",
+      "description": "静默升级两个应用，检查命令通道并回收新增录音；中断后查询原任务。",
+      "example": "rtime-phone dev ready --approve --wait 180",
+      "capabilities": [
+        "app.update_check",
+        "app.update_status",
+        "app.update_silent",
+        "device.diagnostics",
+        "admin.status",
+        "recording.queue",
+        "recording.check"
+      ],
+      "interface": "background",
+      "requires": [
+        "admin"
+      ],
+      "minimum_remote_code": 12,
+      "minimum_recording_code": 10
+    },
+    {
+      "id": "files received",
+      "title": "文件收件箱",
+      "description": "查看手机已选取回传、电脑已发送的文件与完整校验状态；手机离线也能查询。",
+      "example": "rtime-phone files received",
+      "capabilities": [],
+      "group": "files",
+      "interface": "background",
+      "requires": [],
+      "minimum_remote_code": 16,
+      "minimum_recording_code": 0,
+      "connection_mode": "mailbox"
+    },
+    {
+      "id": "files fetch",
+      "title": "下载已回传文件",
+      "description": "指定收件箱ID，分段下载并校验SHA；中断后加--resume，不覆盖已有文件。",
+      "example": "rtime-phone files fetch <文件ID> --out <新文件路径>",
+      "capabilities": [],
+      "group": "files",
+      "interface": "background",
+      "requires": [],
+      "minimum_remote_code": 16,
+      "minimum_recording_code": 0,
+      "connection_mode": "mailbox"
+    },
+    {
+      "id": "files send",
+      "title": "发送大文件",
+      "description": "最多512MiB，支持原任务续传；到手机文件收发页选择保存，不需要Shizuku。",
+      "example": "rtime-phone files send <文件路径> --approve",
+      "capabilities": [],
+      "group": "files",
+      "interface": "background",
+      "requires": [],
+      "minimum_remote_code": 16,
+      "minimum_recording_code": 0,
+      "connection_mode": "mailbox"
+    },
+    {
+      "id": "do ui.snapshot",
+      "title": "查看当前界面",
+      "description": "获取新鲜节点和窗口范围；后续触摸必须使用本次快照编号。",
+      "example": "rtime-phone do ui.snapshot package=<应用包名>",
+      "capabilities": [
+        "ui.snapshot",
+        "ui.windows",
+        "ui.screenshot"
+      ],
+      "group": "apps",
+      "interface": "foreground",
+      "requires": [],
+      "minimum_remote_code": 16,
+      "minimum_recording_code": 0
+    },
+    {
+      "id": "do ui.tap",
+      "title": "触摸、长按与手势",
+      "description": "支持网页控件触摸、长按、滑动、拖动和双指缩放；动作后重新观察效果。",
+      "example": "rtime-phone do ui.tap package=<应用包名> snapshot=<快照ID> node=<节点ID> --approve",
+      "capabilities": [
+        "ui.tap",
+        "ui.long_press",
+        "ui.swipe",
+        "ui.drag",
+        "ui.pinch",
+        "ui.gesture"
+      ],
+      "group": "apps",
+      "interface": "foreground",
+      "requires": [],
+      "minimum_remote_code": 16,
+      "minimum_recording_code": 0
+    },
+    {
+      "id": "do ui.editor_action",
+      "title": "输入与键盘动作",
+      "description": "普通输入框支持文字、选区、搜索、完成、回车和方向键；密码字段拒绝。",
+      "example": "rtime-phone do ui.editor_action package=<应用包名> snapshot=<快照ID> node=<节点ID> action=DONE --approve",
+      "capabilities": [
+        "ui.text",
+        "ui.commit_text",
+        "ui.select_text",
+        "ui.editor_action"
+      ],
+      "group": "apps",
+      "interface": "foreground",
+      "requires": [],
+      "minimum_remote_code": 16,
+      "minimum_recording_code": 0
+    },
+    {
+      "id": "do ui.global",
+      "title": "系统界面操作",
+      "description": "支持最近任务、通知、快捷设置、收起通知、关机菜单和锁屏；仍需当前应用范围授权。",
+      "example": "rtime-phone do ui.global package=<当前应用包名> action=NOTIFICATIONS --approve",
+      "capabilities": [
+        "ui.global"
+      ],
+      "group": "apps",
+      "interface": "foreground",
+      "requires": [],
+      "minimum_remote_code": 16,
+      "minimum_recording_code": 0
+    },
+    {
+      "id": "photos configure",
+      "group": "files",
+      "title": "配置相册归档服务端",
+      "description": "静默保存Immich服务端HTTPS地址与API密钥至Android Keystore。",
+      "example": "rtime-phone photos configure --endpoint https://photos.example.com --token-stdin --approve",
+      "capabilities": [
+        "photos.configure"
+      ],
+      "interface": "background",
+      "requires": [],
+      "minimum_remote_code": 16,
+      "minimum_recording_code": 0
+    },
+    {
+      "id": "photos sync",
+      "group": "files",
+      "title": "静默同步手机相册",
+      "description": "手动触发后台静默增量同步指定相册目录至自建Immich，按SHA-1去重并映射相册分类。",
+      "example": "rtime-phone photos sync --kind all --approve",
+      "capabilities": [
+        "photos.sync"
+      ],
+      "interface": "background",
+      "requires": [
+        "admin"
+      ],
+      "minimum_remote_code": 16,
+      "minimum_recording_code": 0
+    },
+    {
+      "id": "photos status",
+      "group": "files",
+      "title": "查看相册同步进度",
+      "description": "只读查询当前或最近一次相册同步计数、已同步相册和状态。",
+      "example": "rtime-phone photos status",
+      "capabilities": [
+        "photos.status"
+      ],
+      "interface": "background",
+      "requires": [],
+      "minimum_remote_code": 16,
+      "minimum_recording_code": 0
+    },
+    {
+      "id": "photos cancel",
+      "group": "files",
+      "title": "停止相册同步",
+      "description": "请求中止正在进行的后台相册同步任务，已传原件保留。",
+      "example": "rtime-phone photos cancel --approve",
+      "capabilities": [
+        "photos.cancel"
+      ],
+      "interface": "background",
+      "requires": [],
+      "minimum_remote_code": 16,
+      "minimum_recording_code": 0
+    }
+  ]
+}

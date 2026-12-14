@@ -1,0 +1,18 @@
+# Development environment for the relay, operator CLI and offline tests.
+# The Android app itself is built by apps/rtime-mobile/android/build.sh.
+[project]
+name = "android-companion-remote"
+version = "0.1.0"
+description = "Self-hosted remote control for your own Android phone: accessibility companion app, outbound HTTPS relay and operator CLI."
+requires-python = ">=3.10"
+license = "AGPL-3.0-only"
+dependencies = []
+
+[tool.uv]
+package = false
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.15.18,<0.16"]
+
+[tool.pytest.ini_options]
+markers = ["unit", "integration", "subprocess", "platform"]

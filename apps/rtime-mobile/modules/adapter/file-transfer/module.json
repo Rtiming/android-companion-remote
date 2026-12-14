@@ -1,0 +1,13 @@
+{
+ "schema_version":"rtime.module/v1alpha1", "id":"file.transfer", "version":"0.1.0-internal", "layer":"adapter", "status":"spike",
+ "extension_tier":"signed_app_release", "runtime":["android","jvm"],
+ "distribution":{"internal":"forbidden","store":"forbidden","admin_bridge":"allowed"},
+ "provides":["device.files.mailbox.action.v1"], "requires":[], "subscribes":[],
+ "android":{"permissions":["android.permission.INTERNET","android.permission.FOREGROUND_SERVICE","android.permission.FOREGROUND_SERVICE_DATA_SYNC","android.permission.POST_NOTIFICATIONS"],"foreground_service_types":["dataSync"]},
+ "data":{"sensitivity":"owner-files","landing_zone":"手机应用私有暂存与owner中继私有文件收件箱；下载由owner保存至Downloads/Rtime",
+ "schema_ref":"docs/security-model.md", "readable_by":["owner"],
+ "upload_channel":"HTTPS；现有设备和控制端独立凭据；文件选择或分享明确授权",
+ "gate":"owner-approved", "owner_approval_ref":"docs/security-model.md",
+ "local_retention":"暂存最长7天；可手动清除自己的副本；不删除源文件"},
+ "on_missing_requirement":"refuse_start"
+}

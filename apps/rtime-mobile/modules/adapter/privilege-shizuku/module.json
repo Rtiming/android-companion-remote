@@ -1,0 +1,42 @@
+{
+  "schema_version": "rtime.module/v1alpha1",
+  "id": "privilege.shizuku",
+  "version": "0.1.0-internal",
+  "layer": "adapter",
+  "status": "spike",
+  "extension_tier": "signed_app_release",
+  "runtime": [
+    "android",
+    "jvm"
+  ],
+  "distribution": {
+    "internal": "forbidden",
+    "store": "forbidden",
+    "admin_bridge": "allowed"
+  },
+  "provides": [
+    "device.admin.query.v1",
+    "device.admin.action.v1"
+  ],
+  "requires": [],
+  "subscribes": [],
+  "android": {
+    "permissions": [
+      "moe.shizuku.manager.permission.API_V23"
+    ],
+    "foreground_service_types": []
+  },
+  "data": {
+    "sensitivity": "screen-content",
+    "landing_zone": "手机与 自托管中继 当前 owner 会话的有界内存；落盘仅不含正文的执行标记",
+    "schema_ref": "docs/security-model.md",
+    "readable_by": [
+      "owner"
+    ],
+    "upload_channel": "HTTPS，设备与控制端独立凭据；角色和本机会话双重检查",
+    "gate": "owner-approved",
+    "owner_approval_ref": "docs/security-model.md",
+    "local_retention": "系统查询仅短期回执，不保存日志正文；本机显式开启命令控制，本次开机有效"
+  },
+  "on_missing_requirement": "refuse_start"
+}

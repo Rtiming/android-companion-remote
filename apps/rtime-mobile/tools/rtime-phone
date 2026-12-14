@@ -1,0 +1,36 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-only
+# 设备解析后经launch.py校验绑定的control.py及其依赖哈希，再带对应operator配置执行。
+case ${0##*/} in
+    rtime-tablet) default_device=tablet ;;
+    *) default_device=phone ;;
+esac
+device=${RTIME_PHONE_DEVICE:-$default_device}
+if [ "${1-}" = "--device" ]; then
+    if [ "$#" -lt 2 ]; then
+        printf '%s\n' '用法：rtime-phone [--device 设备名] 命令 [参数...]' >&2
+        exit 2
+    fi
+    device=$2
+    shift 2
+fi
+case "$device" in
+    ''|*[!abcdefghijklmnopqrstuvwxyz0123456789-]*)
+        printf '%s\n' '设备名须符合[a-z0-9-]{1,32}' >&2
+        exit 2 ;;
+esac
+if [ "${#device}" -gt 32 ]; then
+    printf '%s\n' '设备名须符合[a-z0-9-]{1,32}' >&2
+    exit 2
+fi
+# 快捷入口通常是~/.local/bin里的符号链接，先解析到源码目录再找launch.py。
+self=$0
+while [ -L "$self" ]; do
+    link=$(readlink "$self")
+    case $link in
+        /*) self=$link ;;
+        *) self=$(dirname "$self")/$link ;;
+    esac
+done
+here=$(cd "$(dirname "$self")" && pwd)
+exec python3 "$here/launch.py" --device "$device" "$@"

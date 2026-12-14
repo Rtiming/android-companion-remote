@@ -1,0 +1,26 @@
+{
+  "schema_version": "rtime.module/v1alpha1",
+  "id": "app.update",
+  "version": "0.2.0-internal",
+  "layer": "adapter",
+  "status": "spike",
+  "extension_tier": "signed_app_release",
+  "runtime": ["android", "jvm"],
+  "distribution": {"internal": "allowed", "admin_bridge": "allowed", "store": "forbidden"},
+  "provides": ["device.update.query.v1", "device.update.action.v1"],
+  "requires": [],
+  "subscribes": [],
+  "android": {
+    "permissions": ["android.permission.INTERNET", "android.permission.REQUEST_INSTALL_PACKAGES", "android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION", "android.permission.FOREGROUND_SERVICE", "android.permission.FOREGROUND_SERVICE_DATA_SYNC", "android.permission.POST_NOTIFICATIONS"],
+    "foreground_service_types": ["dataSync"]
+  },
+  "data": {
+    "sensitivity": "none",
+    "gate": "not-applicable",
+    "landing_zone": "手机应用私有更新缓存与单个持久安装任务；不读写录音、连接凭据或远控授权",
+    "schema_ref": "apps/rtime-mobile/modules/adapter/app-update/MODULE.md",
+    "readable_by": ["owner"],
+    "local_retention": "一个当前任务和每个自有应用最近一次安装回执；下载临时文件在结束时删除"
+  },
+  "on_missing_requirement": "refuse_start"
+}

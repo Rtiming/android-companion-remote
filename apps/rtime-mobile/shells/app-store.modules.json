@@ -1,0 +1,9 @@
+{
+  "shell": "app-store",
+  "_what": "公开发行壳的模块白名单。这是一份**显式**名单，不是自动收录——新增模块默认进不了公开包。",
+  "_why": "`app-internal` 自动收录 modules/ 下所有 internal 允许的模块（加模块零登记）；`app-store` 必须逐个登记。两条 lane 的取模块方式故意不同，这是安全模型不是省事：审核就绪要求公开包里没有未获准模块的依赖、manifest、DEX/native symbol 和 component，而不是运行时把它藏起来。",
+  "_gate": "白名单与模块自己的 distribution.store 是**两道独立的门**。名单里有、但模块标 review_required/forbidden 的，装配依然失败（kernel/test 里有对应用例）。",
+
+  "modules": [],
+  "_modules_why": "当前为空。既有设计的判断没有变：先做 owner-only 内部版，公开发行是独立泳道，要单独过备案、隐私、权限、审核证据门（见 rtime-mobile-modular-architecture-2026-08 §8.4 与 §十一 M8）。在那之前这份名单保持为空，比填一个乐观的名单诚实。"
+}

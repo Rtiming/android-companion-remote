@@ -1,0 +1,1476 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Owner-only, outbound phone control relay. It never executes device commands."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+import re
+import secrets
+import stat
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from rtime_mobile_files import FileInbox, FileRefused
+from rtime_mobile_health import HealthStore, availability, validate_health
+
+ID = re.compile(r"[0-9a-f]{32}")
+PIN = re.compile(r"[0-9]{4,16}")
+UNLOCK_RESULTS = (
+    "unlocked",
+    "already_unlocked",
+    "disabled",
+    "failed",
+    "pin_rejected",
+    "still_locked",
+    "keypad_unavailable",
+    "expired",
+)
+UNLOCK_FAILURES = ("pin_rejected", "still_locked")
+PACKAGE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+")
+CAPABILITIES = frozenset(
+    {
+        "ui.snapshot",
+        "ui.screenshot",
+        "ui.click",
+        "ui.tap",
+        "ui.long_press",
+        "ui.swipe",
+        "ui.drag",
+        "ui.pinch",
+        "ui.gesture",
+        "ui.commit_text",
+        "ui.editor_action",
+        "ui.select_text",
+        "ui.global",
+        "ui.windows",
+        "ui.text",
+        "ui.scroll",
+        "ui.back",
+        "ui.home",
+        "app.launch",
+        "ui.foreground",
+        "app.list",
+        "admin.status",
+        "admin.packages",
+        "admin.app_info",
+        "admin.app_launch",
+        "admin.app_stop",
+        "admin.key",
+        "app.update_check",
+        "app.update_status",
+        "app.update",
+        "app.update_silent",
+        "app.update_resume",
+        "app.update_cancel",
+        "device.diagnostics",
+        "device.logs",
+        "device.app_info",
+        "device.auth_status",
+        "device.app_crashes",
+        "files.list",
+        "files.stat",
+        "files.read",
+        "files.write",
+        "files.recording_copy",
+        "recording.library",
+        "recording.queue",
+        "recording.upload",
+        "recording.pause",
+        "recording.retry",
+        "recording.check",
+        "photos.configure",
+        "photos.sync",
+        "photos.status",
+        "photos.cancel",
+    }
+)
+SCREEN_OFF_CAPABILITIES = frozenset(
+    {
+        "admin.status",
+        "admin.packages",
+        "admin.app_info",
+        "admin.app_stop",
+        "app.update_check",
+        "app.update_status",
+        "app.update_silent",
+        "app.update_resume",
+        "app.update_cancel",
+        "device.diagnostics",
+        "device.logs",
+        "device.app_info",
+        "device.auth_status",
+        "device.app_crashes",
+        "files.list",
+        "files.stat",
+        "files.read",
+        "files.write",
+        "files.recording_copy",
+        "recording.library",
+        "recording.queue",
+        "recording.upload",
+        "recording.pause",
+        "recording.retry",
+        "recording.check",
+        "photos.configure",
+        "photos.sync",
+        "photos.status",
+        "photos.cancel",
+    }
+)
+MAX_BODY = 2 * 1024 * 1024
+MAX_RESULTS = 16 * 1024 * 1024
+
+
+def encoded(value):
+    return json.dumps(
+        value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode()
+
+
+class Refused(Exception):
+    def __init__(self, status, reason):
+        self.status, self.reason = status, reason
+
+
+def require(condition, status=400, reason="invalid_request"):
+    if not condition:
+        raise Refused(status, reason)
+
+
+def fields(body, expected):
+    require(isinstance(body, dict) and set(body) == set(expected))
+
+
+def ui_arguments(capability, args):
+    """Mirror RemotePolicy; reject malformed actions before they enter a queue."""
+    expected = {
+        "ui.foreground": set(),
+        "ui.windows": set(),
+        "app.list": set(),
+        "ui.click": {"snapshot", "node"},
+        "ui.tap": {"snapshot", "node"},
+        "ui.long_press": {"snapshot", "node"},
+        "ui.text": {"snapshot", "node", "text"},
+        "ui.commit_text": {"snapshot", "node", "text"},
+        "ui.scroll": {"snapshot", "node", "direction"},
+        "ui.swipe": {"snapshot", "node", "direction"},
+        "ui.pinch": {"snapshot", "node", "direction"},
+        "ui.drag": {"snapshot", "node", "to_node", "duration"},
+        "ui.gesture": {"snapshot", "x1", "y1", "x2", "y2", "duration"},
+        "ui.editor_action": {"snapshot", "node", "action"},
+        "ui.select_text": {"snapshot", "node", "start", "end"},
+        "ui.global": {"action"},
+    }.get(capability, set())
+    fields(
+        args,
+        expected
+        if capability in {"ui.foreground", "ui.windows", "app.list"}
+        else expected | {"package"},
+    )
+    require(
+        all(
+            isinstance(v, str) and len(v) <= 4000 and "\x00" not in v
+            for v in args.values()
+        )
+    )
+    if "snapshot" in args:
+        require(ID.fullmatch(args["snapshot"]))
+    for key in ("node", "to_node"):
+        if key in args:
+            require(re.fullmatch(r"[0-9]{1,4}", args[key]))
+    for key in ("x1", "y1", "x2", "y2", "start", "end", "duration"):
+        if key in args:
+            require(re.fullmatch(r"0|[1-9][0-9]{0,4}", args[key]))
+            low, high = (
+                (50, 2000)
+                if key == "duration"
+                else (0, 4000)
+                if key in {"start", "end"}
+                else (0, 10000)
+            )
+            require(low <= int(args[key]) <= high)
+    directions = {
+        "ui.scroll": {"forward", "backward"},
+        "ui.swipe": {"up", "down", "left", "right"},
+        "ui.pinch": {"in", "out"},
+    }
+    if capability in directions:
+        require(args["direction"] in directions[capability])
+    if capability == "ui.global":
+        require(
+            args["action"]
+            in {
+                "RECENTS",
+                "NOTIFICATIONS",
+                "QUICK_SETTINGS",
+                "DISMISS_SHADE",
+                "POWER_DIALOG",
+                "LOCK_SCREEN",
+            }
+        )
+    if capability == "ui.editor_action":
+        require(
+            args["action"]
+            in {
+                "GO",
+                "SEARCH",
+                "SEND",
+                "NEXT",
+                "DONE",
+                "PREVIOUS",
+                "ENTER",
+                "TAB",
+                "ESCAPE",
+                "BACKSPACE",
+                "LEFT",
+                "RIGHT",
+                "UP",
+                "DOWN",
+            }
+        )
+    if capability == "ui.select_text":
+        require(int(args["start"]) <= int(args["end"]))
+
+
+def device_arguments(capability, args):
+    """KEEP IN SYNC: device-commands/src/DevicePolicy.kt; fail before queueing."""
+    expected = {
+        "files.list": {"root", "path", "offset"},
+        "recording.library": {"offset"},
+        "files.stat": {"root", "path", "version"},
+        "recording.upload": {"root", "path", "version"},
+        "files.recording_copy": {"root", "path", "version"},
+        "files.read": {"root", "path", "version", "offset"},
+        "files.write": {"path", "transfer", "sha256", "bytes", "offset", "data"},
+        "photos.configure": {"endpoint", "token", "device_id"},
+        "photos.sync": {"folders", "kind", "limit", "since"},
+    }.get(capability, set())
+    filtered = capability == "files.list" and set(args) == expected | {
+        "package",
+        "kind",
+        "since",
+        "until",
+    }
+    if not filtered:
+        fields(args, expected | {"package"})
+    require(all(isinstance(value, str) for value in args.values()))
+    if capability in {"device.app_info", "device.app_crashes"}:
+        require(len(args["package"]) <= 240 and PACKAGE.fullmatch(args["package"]))
+        return
+    require(
+        args["package"]
+        == (
+            "site.rtime.mobile"
+            if capability.startswith("recording.")
+            else "site.rtime.mobile.control"
+        )
+    )
+    if "root" in args:
+        require(args["root"] in {"recordings", "inbox", "shared", "camera"})
+    if capability == "recording.upload":
+        require(args["root"] == "recordings")
+    if capability == "files.recording_copy":
+        require(args["root"] == "inbox")
+    if "path" in args:
+        path = args["path"]
+        require(len(path) <= 1024)
+        require(
+            path == ""
+            and capability == "files.list"
+            or bool(path)
+            and all(
+                part.strip()
+                and part not in {".", ".."}
+                and (args.get("root") == "shared" or not part.startswith("."))
+                and "\\" not in part
+                and all(ord(char) >= 32 and ord(char) != 127 for char in part)
+                for part in path.split("/")
+            )
+        )
+    if "version" in args:
+        require(re.fullmatch(r"[a-f0-9]{64}", args["version"]))
+    if "offset" in args:
+        require(
+            re.fullmatch(r"0|[1-9][0-9]{0,10}", args["offset"])
+            and int(args["offset"]) <= 2 * 1024**3
+        )
+    if capability in {"files.list", "recording.library"}:
+        require(int(args["offset"]) <= 20000)
+    if filtered:
+        require(args["kind"] in {"all", "images", "audio", "video"})
+        require(
+            all(
+                re.fullmatch(r"0|[1-9][0-9]{0,14}", args[key])
+                for key in ("since", "until")
+            )
+        )
+        require(int(args["since"]) < int(args["until"]))
+    if capability == "photos.configure":
+        ep = args["endpoint"]
+        tok = args["token"]
+        dev = args["device_id"]
+        require(
+            ep.startswith("https://")
+            and 12 <= len(ep) <= 256
+            and all(not c.isspace() and ord(c) >= 32 for c in ep)
+        )
+        require(8 <= len(tok) <= 256 and "\r" not in tok and "\n" not in tok)
+        require(re.fullmatch(r"[A-Za-z0-9._-]{1,64}", dev))
+    if capability == "photos.sync":
+        raw_folders = args["folders"]
+        require(1 <= len(raw_folders) <= 2048)
+        parts = [p.strip() for p in raw_folders.split(",")]
+        require(1 <= len(parts) <= 32 and all(parts))
+        for folder in parts:
+            require(
+                len(folder) <= 1024
+                and all(
+                    seg.strip()
+                    and seg not in {".", ".."}
+                    and not seg.startswith(".")
+                    and "\\" not in seg
+                    and all(ord(ch) >= 32 and ord(ch) != 127 for ch in seg)
+                    for seg in folder.split("/")
+                )
+            )
+            low = folder.lower()
+            require(
+                "secretalbum" not in low
+                and ".globalt" not in low
+                and ".thumb" not in low
+            )
+        require(args["kind"] in {"all", "images"})
+        require(re.fullmatch(r"0|[1-9][0-9]{0,5}", args["limit"]))
+        require(re.fullmatch(r"0|[1-9][0-9]{0,14}", args["since"]))
+    if capability == "files.write":
+        require("/" not in args["path"] and len(args["path"].encode()) <= 180)
+        require(
+            ID.fullmatch(args["transfer"])
+            and re.fullmatch(r"[a-f0-9]{64}", args["sha256"])
+        )
+        require(
+            re.fullmatch(r"[0-9]{1,8}", args["bytes"])
+            and 1 <= int(args["bytes"]) <= 16 * 1024**2
+        )
+        require(
+            len(args["data"]) <= 87384
+            and re.fullmatch(r"[A-Za-z0-9+/]*={0,2}", args["data"])
+        )
+
+
+class Relay:
+    """One epoch owns all leases. A restart invalidates every old command/session."""
+
+    def __init__(
+        self,
+        audit=None,
+        clock=time.monotonic,
+        revocations=None,
+        health_store=None,
+        devices=(),
+        file_store=None,
+    ):
+        self.epoch = secrets.token_hex(16)
+        self.clock, self.audit = clock, audit or (lambda event: None)
+        self.sessions = {}
+        self.presence = {}
+        self.wakes = {}  # 每台设备只保留最近一次亮屏请求，进程重启即失效。
+        self.unlocks = {}
+        self.unlock_cooldowns = {}
+        self.poll_generations = {}
+        self.unlock_poll_generations = {}
+        self.health_store, self.devices = health_store, set(devices)
+        self.file_store = file_store
+        self.commands = {}
+        self.revocations = revocations or Revocations()
+        self.condition = threading.Condition(threading.RLock())
+
+    def bump_poll_generation(self, device):
+        # 端侧为单线程顺序轮询，新心跳或新长轮询到来即意味着旧连接已取消，立即淘汰旧等待线程防止抢单吞回执。
+        generation = self.poll_generations.get(device, 0) + 1
+        self.poll_generations[device] = generation
+        self.condition.notify_all()
+        return generation
+
+    def bump_unlock_poll_generation(self, device):
+        generation = self.unlock_poll_generations.get(device, 0) + 1
+        self.unlock_poll_generations[device] = generation
+        self.condition.notify_all()
+        return generation
+
+    def emit(self, kind, device, command=None):
+        self.audit(
+            {
+                "at": int(time.time()),
+                "event": kind,
+                "device": device,
+                "command": command,
+            }
+        )
+
+    def session(self, device, body):
+        require(body.get("epoch") == self.epoch, 409, "epoch_changed")
+        session = self.sessions.get(device)
+        require(
+            session is not None and session["id"] == body.get("session"),
+            410,
+            "session_closed",
+        )
+        require(
+            not self.revocations.contains(device, session["consent"]),
+            403,
+            "remote_disabled",
+        )
+        require(session["until"] > self.clock(), 410, "session_expired")
+        return session
+
+    def open(self, device, body):
+        base = {"session", "packages", "seconds", "consent", "all_apps"}
+        require(isinstance(body, dict) and set(body) in (base, base | {"headless"}))
+        require(isinstance(body["session"], str) and ID.fullmatch(body["session"]))
+        require(type(body["seconds"]) is int and 1 <= body["seconds"] <= 1800)
+        require(isinstance(body["consent"], str) and ID.fullmatch(body["consent"]))
+        require(type(body["all_apps"]) is bool)
+        headless = body.get("headless", False)
+        require(type(headless) is bool)
+        require(
+            not self.revocations.contains(device, body["consent"]),
+            403,
+            "remote_disabled",
+        )
+        packages = body["packages"]
+        require(isinstance(packages, list) and 1 <= len(packages) <= 128)
+        require(all(isinstance(p, str) and PACKAGE.fullmatch(p) for p in packages))
+        old = self.sessions.get(device)
+        require(old is None or old["id"] != body["session"], 409, "session_id_used")
+        if (
+            device in self.presence
+            and self.presence[device]["consent"] != body["consent"]
+        ):
+            self.presence.pop(device)
+        self.close(device)
+        self.commands = {
+            key: value
+            for key, value in self.commands.items()
+            if value["device"] != device
+        }
+        self.sessions[device] = dict(
+            id=body["session"],
+            packages=sorted(set(packages)),
+            all_apps=body["all_apps"],
+            consent=body["consent"],
+            headless=headless,
+            until=self.clock() + body["seconds"],
+            last_seen=self.clock(),
+        )
+        if not headless:
+            self.unlock_cooldowns.pop(device, None)
+        self.emit("opened", device)
+        return {
+            "epoch": self.epoch,
+            "session": body["session"],
+            "seconds": body["seconds"],
+        }
+
+    def close(self, device):
+        session = self.sessions.get(device)
+        if session is not None:
+            session["until"] = 0
+        for command in self.commands.values():
+            if command["device"] == device:
+                if command["status"] == "dispatched":
+                    command["status"] = "unknown"
+                elif command["status"] in {"planned", "queued"}:
+                    command["status"] = "expired"
+                command["args"] = None
+                command["result"] = None
+        self.emit("closed", device)
+        self.condition.notify_all()
+
+    def wake_state(self, device):
+        record = self.wakes.get(device)
+        if record and record["deadline"] <= self.clock():
+            if record["status"] in {"queued", "dispatched"}:
+                record["status"] = (
+                    "expired" if record["status"] == "queued" else "unknown"
+                )
+        return record
+
+    def wake_request(self, body):
+        fields(body, ("epoch", "device", "session"))
+        device = body["device"]
+        require(isinstance(device, str) and device in self.devices, 403, "wrong_device")
+        require(body["epoch"] == self.epoch, 409, "epoch_changed")
+        p = self.presence.get(device)
+        require(p and p["health"]["version_code"] >= 19, 409, "wake_not_supported")
+        row = next(r for r in self.status()["devices"] if r["device"] == device)
+        require(body["session"] == row["session"], 410, "session_closed")
+        require(
+            p["health"]["enabled"]
+            and p["health"]["notifications"]
+            and not self.revocations.contains(device, p["consent"]),
+            403,
+            "remote_disabled",
+        )
+        current = self.wake_state(device)
+        if not (
+            current
+            and current["status"] in {"queued", "dispatched"}
+            and current["consent"] == p["consent"]
+            and current["instance"] == p["instance"]
+        ):
+            current = dict(
+                id=secrets.token_hex(16),
+                status="queued",
+                consent=p["consent"],
+                instance=p["instance"],
+                deadline=self.clock() + 1800,
+            )
+            self.wakes[device] = current
+            self.emit("screen_wake_queued", device, current["id"])
+            self.condition.notify_all()
+        return self.wake_receipt(current)
+
+    def wake_receipt(self, record):
+        return dict(
+            epoch=self.epoch,
+            id=record["id"],
+            status=record["status"],
+            remaining_seconds=max(0, int(record["deadline"] - self.clock())),
+        )
+
+    def wake_result(self, device, body):
+        fields(body, ("epoch", "id", "instance", "consent", "status"))
+        record = self.wake_state(device)
+        require(
+            body["epoch"] == self.epoch
+            and record
+            and record["id"] == body["id"]
+            and record["consent"] == body["consent"]
+            and record["instance"] == body["instance"],
+            409,
+            "wake_changed",
+        )
+        require(
+            not self.revocations.contains(device, body["consent"]),
+            403,
+            "remote_disabled",
+        )
+        require(
+            body["status"] in ("awake_locked", "awake", "disabled", "failed", "expired")
+        )
+        require(
+            record["status"] == "dispatched" or record["status"] == body["status"],
+            409,
+            "wake_finished",
+        )
+        record["status"] = body["status"]
+        return self.wake_receipt(record)
+
+    def unlock_record(self, body):
+        device = body["device"]
+        require(isinstance(device, str) and device in self.devices, 403, "wrong_device")
+        record = self.unlocks.get(device)
+        require(
+            body["epoch"] == self.epoch and record and record["id"] == body["id"],
+            404,
+            "unknown_unlock",
+        )
+        return record
+
+    def unlock_receipt(self, record):
+        return self.wake_receipt(record) | dict(
+            method=record["method"], error=record["error"]
+        )
+
+    def cancel_unlock(self, device):
+        record = self.unlocks.get(device)
+        if record and record["status"] in ("queued", "dispatched"):
+            record.update(status="cancelled", pin=None)
+            self.emit("screen_unlock_result", device, record["id"])
+            self.condition.notify_all()
+
+    @staticmethod
+    def unlock_matches(record, body):
+        return all(record[key] == body[key] for key in ("instance", "consent"))
+
+    def unlock_request(self, body):
+        fields(body, ("epoch", "device", "session", "pin"))
+        pin = body["pin"]
+        require(isinstance(pin, str) and PIN.fullmatch(pin), 400, "invalid_pin")
+        device = body["device"]
+        require(isinstance(device, str) and device in self.devices, 403, "wrong_device")
+        require(body["epoch"] == self.epoch, 409, "epoch_changed")
+        p = self.presence.get(device)
+        require(p and p["health"]["version_code"] >= 21, 409, "unlock_not_supported")
+        row = next(row for row in self.status()["devices"] if row["device"] == device)
+        require(row["session"] == body["session"], 410, "session_closed")
+        require(
+            p["health"]["enabled"]
+            and p["health"]["notifications"]
+            and not self.revocations.contains(device, p["consent"]),
+            403,
+            "remote_disabled",
+        )
+        require(
+            self.unlock_cooldowns.get(device, 0) <= self.clock(), 429, "unlock_cooldown"
+        )
+        previous = self.unlocks.get(device)
+        require(
+            not (
+                previous
+                and previous["status"] in ("queued", "dispatched")
+                and self.unlock_matches(previous, p)
+            ),
+            409,
+            "unlock_in_progress",
+        )
+        self.cancel_unlock(device)
+        record = dict(
+            id=secrets.token_hex(16),
+            status="queued",
+            deadline=self.clock() + 60,
+            consent=p["consent"],
+            instance=p["instance"],
+            pin=pin,
+            method=None,
+            error=None,
+        )
+        self.unlocks[device] = record
+        self.emit("screen_unlock_queued", device, record["id"])
+        self.condition.notify_all()
+        self.condition.notify_all()
+        return self.unlock_receipt(record)
+
+    def unlock_poll(self, device, body, wait=15):
+        fields(body, ("instance", "consent"))
+        require(
+            all(
+                isinstance(value, str) and ID.fullmatch(value)
+                for value in body.values()
+            )
+        )
+        deadline = time.monotonic() + wait
+        require(
+            not self.revocations.contains(device, body["consent"]),
+            403,
+            "remote_disabled",
+        )
+        generation = self.bump_unlock_poll_generation(device)
+        while True:
+            self.prune()
+            if self.unlock_poll_generations.get(device) != generation:
+                return {"idle": True}
+            require(
+                not self.revocations.contains(device, body["consent"]),
+                403,
+                "remote_disabled",
+            )
+            p = self.presence.get(device)
+            record = self.unlocks.get(device)
+            if (
+                p
+                and p["health"]["enabled"]
+                and p["health"]["notifications"]
+                and p["health"]["version_code"] >= 21
+                and self.unlock_matches(p, body)
+                and record
+                and record["status"] == "queued"
+                and self.unlock_matches(record, body)
+            ):
+                pin = record["pin"]
+                record.update(
+                    pin=None,
+                    status="dispatched",
+                    session_at_dispatch=self.sessions.get(device, {}).get("id"),
+                )
+                self.emit("screen_unlock_dispatched", device, record["id"])
+                receipt = self.wake_receipt(record)
+                return dict(
+                    idle=False,
+                    epoch=self.epoch,
+                    id=record["id"],
+                    remaining_seconds=receipt["remaining_seconds"],
+                    pin=pin,
+                )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return {"idle": True}
+            self.condition.wait(remaining)
+
+    def unlock_result(self, device, body):
+        require(isinstance(body, dict))
+        fields(
+            body,
+            ("epoch", "id", "instance", "consent", "status", "method", "error")
+            if "error" in body
+            else ("epoch", "id", "instance", "consent", "status", "method"),
+        )
+        record = self.unlocks.get(device)
+        require(
+            body["epoch"] == self.epoch
+            and record
+            and record["id"] == body["id"]
+            and self.unlock_matches(record, body),
+            409,
+            "unlock_changed",
+        )
+        require(
+            not self.revocations.contains(device, body["consent"]),
+            403,
+            "remote_disabled",
+        )
+        status, method, error = body["status"], body["method"], body.get("error")
+        require(
+            status in UNLOCK_RESULTS and method in ("shizuku", "accessibility", "none")
+        )
+        require(
+            error is None
+            or isinstance(error, str)
+            and re.fullmatch(r"[a-z0-9_]{0,64}", error)
+        )
+        # 终态错码不得成为回传凭据的通道。
+        error = error if error and not re.search(r"[0-9]{4}", error) else None
+        if record["status"] != "dispatched":
+            require(
+                (record["status"], record["method"], record["error"])
+                == (status, method, error),
+                409,
+                "unlock_finished",
+            )
+            return self.unlock_receipt(record)
+        record.update(status=status, method=method, error=error)
+        if status in UNLOCK_FAILURES:
+            latest_session = self.sessions.get(device, {}).get("id")
+            if latest_session == record["session_at_dispatch"]:
+                self.unlock_cooldowns[device] = self.clock() + 300
+        elif status in ("unlocked", "already_unlocked"):
+            self.unlock_cooldowns.pop(device, None)
+        self.emit("screen_unlock_result", device, record["id"])
+        return self.unlock_receipt(record)
+
+    def health(self, device, body):
+        fields(body, ("instance", "consent", "health"))
+        require(
+            all(
+                isinstance(body[k], str) and ID.fullmatch(body[k])
+                for k in ("instance", "consent")
+            )
+        )
+        require(validate_health(body["health"]))
+        require(
+            not self.revocations.contains(device, body["consent"]),
+            403,
+            "remote_disabled",
+        )
+        self.presence[device] = dict(body, at=self.clock())
+        self.bump_poll_generation(device)
+        self.bump_unlock_poll_generation(device)
+        value = body["health"]
+        old = self.sessions.get(device)
+        if not value["locked"] and value["interactive"]:
+            self.unlock_cooldowns.pop(device, None)
+        hard_close = (
+            (old and old["consent"] != body["consent"])
+            or not value["enabled"]
+            or not value["notifications"]
+        )
+        ui_unavailable = (
+            not value["interactive"]
+            or not value["accessibility_connected"]
+            or value["locked"]
+        )
+        if hard_close or (ui_unavailable and not (old and old.get("headless"))):
+            if self.sessions.get(device, {}).get("until", 0) > self.clock():
+                self.close(device)
+        elif ui_unavailable and old and old.get("headless"):
+            for command in self.commands.values():
+                if (
+                    command["device"] == device
+                    and command["capability"] not in SCREEN_OFF_CAPABILITIES
+                ):
+                    if command["status"] == "dispatched":
+                        command["status"] = "unknown"
+                    elif command["status"] in {"planned", "queued"}:
+                        command["status"] = "expired"
+                    command["args"] = None
+                    command["result"] = None
+        reply = {"received": True}
+        wake = self.wake_state(device)
+        if wake and wake["status"] in {"queued", "dispatched"}:
+            if (
+                wake["instance"] != body["instance"]
+                or wake["consent"] != body["consent"]
+                or not value["enabled"]
+                or not value["notifications"]
+            ):
+                wake["status"] = "cancelled"
+            elif wake["status"] == "queued":
+                wake["status"] = "dispatched"
+                reply["screen_wake"] = self.wake_receipt(wake)
+        unlock = self.unlocks.get(device)
+        if unlock and unlock["status"] in ("queued", "dispatched"):
+            if (
+                not self.unlock_matches(unlock, body)
+                or not value["enabled"]
+                or not value["notifications"]
+                or value["version_code"] < 21
+            ):
+                self.cancel_unlock(device)
+            elif unlock["status"] == "queued":
+                reply["unlock_pending"] = True
+        return reply
+
+    def status(self):
+        now = self.clock()
+        devices = []
+        for device in sorted(
+            self.devices | self.sessions.keys() | self.presence.keys()
+        ):
+            s, p = self.sessions.get(device), self.presence.get(device)
+            state = availability(s, p, now)
+            if (p or s) and self.revocations.contains(
+                device, p["consent"] if p else s["consent"] if s else None
+            ):
+                state = "disabled"
+            devices.append(
+                dict(
+                    device=device,
+                    session=(
+                        s["id"]
+                        if s and (not p or s["consent"] == p["consent"])
+                        else p["instance"]
+                        if p
+                        else None
+                    ),
+                    active=state in {"ready", "ready_legacy"},
+                    headless_active=bool(
+                        state == "standby_locked"
+                        and s
+                        and s.get("headless")
+                        and s["until"] > now
+                        and now - s["last_seen"] <= 45
+                    ),
+                    availability=state,
+                    remaining_seconds=max(0, int(s["until"] - now)) if s else 0,
+                    last_seen_seconds=max(0, int(now - s["last_seen"])) if s else None,
+                    packages=s["packages"] if s else [],
+                    all_apps=s["all_apps"] if s else False,
+                    health=p["health"] if p else None,
+                    health_age_seconds=max(0, int(now - p["at"])) if p else None,
+                )
+            )
+        return {"epoch": self.epoch, "devices": devices}
+
+    def available(self, device, capability=None):
+        now = self.clock()
+        session = self.sessions.get(device)
+        state = availability(session, self.presence.get(device), now)
+        if state in {"ready", "ready_legacy"}:
+            return
+        if (
+            state == "standby_locked"
+            and capability in SCREEN_OFF_CAPABILITIES
+            and session
+            and session.get("headless")
+            and session["until"] > now
+            and now - session["last_seen"] <= 45
+        ):
+            return
+        raise Refused(409, "device_not_ready")
+
+    def prune(self):
+        now = self.clock()
+        for device, record in self.unlocks.items():
+            if record["deadline"] <= now and record["status"] in (
+                "queued",
+                "dispatched",
+            ):
+                status = "expired" if record["status"] == "queued" else "unknown"
+                record.update(status=status, pin=None)
+                self.emit("screen_unlock_result", device, record["id"])
+        for command in self.commands.values():
+            if command["deadline"] < now:
+                if command["status"] in {"planned", "queued"}:
+                    command["status"] = "expired"
+                elif command["status"] == "dispatched":
+                    command["status"] = "unknown"
+                command["args"] = None
+            if command.get("result_at", now) + 120 < now:
+                command["result"] = None
+
+    def plan(self, body):
+        fields(body, ("device", "epoch", "session", "id", "capability", "args"))
+        require(isinstance(body["device"], str))
+        session = self.session(body["device"], body)
+        self.available(body["device"], capability=body.get("capability"))
+        require(isinstance(body["id"], str) and ID.fullmatch(body["id"]))
+        require(
+            isinstance(body["capability"], str) and body["capability"] in CAPABILITIES
+        )
+        args = body["args"]
+        require(
+            isinstance(args, dict)
+            and len(encoded(args))
+            <= (96 * 1024 if body["capability"] == "files.write" else 16 * 1024)
+        )
+        if body["capability"] in {
+            "ui.foreground",
+            "ui.windows",
+            "app.list",
+            "admin.status",
+            "admin.packages",
+        }:
+            require(not args)
+        else:
+            target = args.get("package")
+            require(isinstance(target, str) and PACKAGE.fullmatch(target))
+            require(
+                session["all_apps"] or target in session["packages"],
+                403,
+                "package_not_allowed",
+            )
+            if body["capability"].startswith("admin."):
+                expected = (
+                    {"package", "key"}
+                    if body["capability"] == "admin.key"
+                    else {"package"}
+                )
+                fields(args, expected)
+                if body["capability"] == "admin.key":
+                    require(args["key"] in {"BACK", "HOME", "APP_SWITCH"})
+            if body["capability"].startswith("app.update"):
+                # KEEP IN SYNC: app-update/src/UpdatePolicy.kt; tested across surfaces.
+                require(target in {"site.rtime.mobile", "site.rtime.mobile.control"})
+                fields(
+                    args,
+                    {"package", "sha256"}
+                    if body["capability"] in {"app.update", "app.update_silent"}
+                    else {"package", "id"}
+                    if body["capability"] in {"app.update_resume", "app.update_cancel"}
+                    else {"package"},
+                )
+                if body["capability"] in {"app.update", "app.update_silent"}:
+                    require(
+                        isinstance(args["sha256"], str)
+                        and re.fullmatch(r"[a-f0-9]{64}", args["sha256"])
+                    )
+                if body["capability"] in {"app.update_resume", "app.update_cancel"}:
+                    require(isinstance(args["id"], str) and ID.fullmatch(args["id"]))
+            if body["capability"].startswith(
+                ("files.", "recording.", "device.", "photos.")
+            ):
+                device_arguments(body["capability"], args)
+            if (
+                body["capability"].startswith("ui.")
+                or body["capability"] == "app.launch"
+            ):
+                ui_arguments(body["capability"], args)
+        fingerprint = hashlib.sha256(encoded(body)).hexdigest()
+        old = self.commands.get(body["id"])
+        if old is not None:
+            require(old["fingerprint"] == fingerprint, 409, "id_conflict")
+            return self.receipt(old)
+        require(len(self.commands) < 1024, 429, "command_limit")
+        ttl = min(session["until"] - self.clock(), 60)
+        command = dict(
+            body,
+            status="planned",
+            fingerprint=fingerprint,
+            deadline=self.clock() + ttl,
+            expires_at_ms=int((time.time() + ttl) * 1000),
+            result=None,
+        )
+        self.commands[body["id"]] = command
+        self.emit("planned", body["device"], body["id"])
+        return self.receipt(command)
+
+    def command(self, body):
+        require(isinstance(body.get("id"), str))
+        command = self.commands.get(body["id"])
+        require(command is not None, 404, "command_not_found")
+        require(
+            body.get("epoch") == command["epoch"] == self.epoch, 409, "epoch_changed"
+        )
+        require(body.get("session") == command["session"], 409, "session_changed")
+        return command
+
+    def apply(self, body):
+        fields(body, ("epoch", "session", "id", "approved"))
+        require(body["approved"] is True, 403, "approval_required")
+        command = self.command(body)
+        self.session(command["device"], body)
+        if command["status"] == "planned":
+            self.available(command["device"], capability=command["capability"])
+            command["status"] = "queued"
+            self.emit("queued", command["device"], command["id"])
+            self.condition.notify_all()
+        return self.receipt(command)
+
+    def poll(self, device, body, wait=20):
+        fields(body, ("epoch", "session"))
+        session = self.session(device, body)
+        session["last_seen"] = self.clock()
+        generation = self.bump_poll_generation(device)
+        deadline = time.monotonic() + wait
+        while True:
+            self.prune()
+            if self.poll_generations.get(device) != generation:
+                return {"idle": True}
+            session = self.session(device, body)
+            for command in self.commands.values():
+                if (
+                    command["device"] == device
+                    and command["session"] == body["session"]
+                    and command["status"] == "queued"
+                ):
+                    command["status"] = "dispatched"
+                    self.emit("dispatched", device, command["id"])
+                    return {
+                        key: command[key]
+                        for key in (
+                            "id",
+                            "epoch",
+                            "session",
+                            "capability",
+                            "args",
+                            "expires_at_ms",
+                        )
+                    } | {
+                        "remaining_seconds": max(
+                            0, int(command["deadline"] - self.clock())
+                        )
+                    }
+            wake = self.wake_state(device)
+            unlock = self.unlocks.get(device)
+            if (wake and wake["status"] == "queued") or (
+                unlock and unlock["status"] == "queued"
+            ):
+                return {"idle": True, "health_needed": True}
+            remaining = min(
+                deadline - time.monotonic(), session["until"] - self.clock()
+            )
+            if remaining <= 0:
+                return {"idle": True}
+            self.condition.wait(remaining)
+
+    def result(self, device, body):
+        fields(body, ("epoch", "session", "id", "status", "result"))
+        session = self.session(device, body)
+        session["last_seen"] = self.clock()
+        command = self.command(body)
+        require(command["device"] == device, 403, "wrong_device")
+        require(body["status"] in {"executed", "refused", "error", "unknown"})
+        require(
+            isinstance(body["result"], dict)
+            and len(encoded(body["result"])) <= MAX_BODY - 4096
+        )
+        fingerprint = hashlib.sha256(encoded(body)).hexdigest()
+        if "result_fingerprint" in command:
+            require(
+                command["result_fingerprint"] == fingerprint, 409, "result_conflict"
+            )
+            return self.receipt(command)
+        require(command["status"] in {"dispatched", "unknown"}, 409, "not_dispatched")
+        command.update(
+            status=body["status"],
+            result=body["result"],
+            result_at=self.clock(),
+            result_fingerprint=fingerprint,
+            args=None,
+        )
+        total = sum(
+            len(encoded(c["result"]))
+            for c in self.commands.values()
+            if c["result"] is not None
+        )
+        for old in sorted(self.commands.values(), key=lambda c: c.get("result_at", 0)):
+            if total <= MAX_RESULTS:
+                break
+            if old["result"] is not None:
+                total -= len(encoded(old["result"]))
+                old["result"] = None
+        self.emit(command["status"], device, command["id"])
+        return self.receipt(command)
+
+    def receipt(self, command):
+        return {
+            key: command[key]
+            for key in (
+                "id",
+                "epoch",
+                "session",
+                "device",
+                "capability",
+                "status",
+                "result",
+            )
+        } | {"remaining_seconds": max(0, int(command["deadline"] - self.clock()))}
+
+    def dispatch(self, role, device, path, body):
+        # File hashing/storage never holds the UI-command/session lock.
+        prefix = "/v1/" + role + "/files/" if role in {"device", "operator"} else ""
+        if prefix and path.startswith(prefix):
+            require(self.file_store is not None, 503, "file_store_unavailable")
+            require(isinstance(body, dict))
+            value = dict(body)
+            if role == "operator":
+                device = value.pop("device", None)
+            require(
+                isinstance(device, str) and device in self.devices, 403, "wrong_device"
+            )
+            try:
+                return self.file_store.dispatch(
+                    role, device, path[len(prefix) :], value
+                )
+            except FileRefused as error:
+                raise Refused(409, str(error)) from None
+        with self.condition:
+            self.prune()
+            if role == "device":
+                if path == "/v1/device/health":
+                    return self.health(device, body)
+                if path == "/v1/device/unlock-poll":
+                    return self.unlock_poll(device, body)
+                if path == "/v1/device/unlock-result":
+                    return self.unlock_result(device, body)
+                if path == "/v1/device/wake-result":
+                    return self.wake_result(device, body)
+                if path == "/v1/device/open":
+                    return self.open(device, body)
+                if path == "/v1/device/poll":
+                    return self.poll(device, body)
+                if path == "/v1/device/result":
+                    receipt = self.result(device, body)
+                    receipt["result"] = None
+                    return receipt
+                if path == "/v1/device/close":
+                    fields(body, ("epoch", "session"))
+                    self.session(device, body)
+                    self.close(device)
+                    return {"closed": True}
+            elif role == "operator":
+                if path == "/v1/operator/status":
+                    fields(body, ())
+                    return self.status()
+                if path == "/v1/operator/stability":
+                    fields(body, ("device", "hours"))
+                    require(
+                        isinstance(body["device"], str)
+                        and re.fullmatch("[a-z0-9-]{1,32}", body["device"])
+                    )
+                    require(type(body["hours"]) is int and 1 <= body["hours"] <= 72)
+                    require(
+                        self.health_store is not None, 503, "diagnostics_unavailable"
+                    )
+                    return self.health_store.report(body["device"], body["hours"])
+                if path == "/v1/operator/unlock":
+                    return self.unlock_request(body)
+                if path == "/v1/operator/unlock-status":
+                    fields(body, ("device", "epoch", "id"))
+                    return self.unlock_receipt(self.unlock_record(body))
+                if path == "/v1/operator/wake":
+                    return self.wake_request(body)
+                if path == "/v1/operator/wake-status":
+                    fields(body, ("device", "epoch", "id"))
+                    require(
+                        isinstance(body["device"], str)
+                        and body["device"] in self.devices,
+                        403,
+                        "wrong_device",
+                    )
+                    record = self.wake_state(body["device"])
+                    require(
+                        body["epoch"] == self.epoch
+                        and record
+                        and record["id"] == body["id"],
+                        404,
+                        "unknown_wake",
+                    )
+                    return self.wake_receipt(record)
+                if path == "/v1/operator/plan":
+                    return self.plan(body)
+                if path == "/v1/operator/apply":
+                    return self.apply(body)
+                if path == "/v1/operator/result":
+                    fields(body, ("epoch", "session", "id"))
+                    return self.receipt(self.command(body))
+                if path == "/v1/operator/stop":
+                    fields(body, ("device", "epoch", "session"))
+                    # Can revoke the last consent even while its transport is asleep/expired.
+                    require(body["epoch"] == self.epoch, 409, "epoch_changed")
+                    session = self.sessions.get(body["device"])
+                    presence = self.presence.get(body["device"])
+                    expected = next(
+                        (
+                            d["session"]
+                            for d in self.status()["devices"]
+                            if d["device"] == body["device"]
+                        ),
+                        None,
+                    )
+                    require(
+                        expected is not None and expected == body["session"],
+                        410,
+                        "session_closed",
+                    )
+                    consent = presence["consent"] if presence else session["consent"]
+                    self.revocations.add(body["device"], consent)
+                    wake = self.wake_state(body["device"])
+                    if wake and wake["status"] in {"queued", "dispatched"}:
+                        wake["status"] = "cancelled"
+                    self.cancel_unlock(body["device"])
+                    if presence:
+                        presence["health"] = dict(presence["health"], enabled=False)
+                    self.close(body["device"])
+                    return {"closed": True}
+            raise Refused(403, "route_not_allowed")
+
+
+def private_json(path):
+    info = path.lstat()
+    require(
+        stat.S_ISREG(info.st_mode)
+        and info.st_uid == os.getuid()
+        and stat.S_IMODE(info.st_mode) == 0o600
+    )
+    return json.loads(path.read_text())
+
+
+class Revocations:
+    """Persist only the owner's last disabled activation for each bound device."""
+
+    def __init__(self, path=None):
+        self.path = path
+        self.values = (
+            private_json(path)
+            if path is not None and (path.exists() or path.is_symlink())
+            else {}
+        )
+        require(isinstance(self.values, dict) and len(self.values) <= 8)
+        require(
+            all(
+                isinstance(k, str)
+                and re.fullmatch("[a-z0-9-]{1,32}", k)
+                and isinstance(v, str)
+                and ID.fullmatch(v)
+                for k, v in self.values.items()
+            )
+        )
+
+    def contains(self, device, consent):
+        return self.values.get(device) == consent
+
+    def add(self, device, consent):
+        values = dict(self.values, **{device: consent})
+        require(len(values) <= 8)
+        if self.path is not None:
+            # Persist before returning a successful stop; no sensitive UI is stored.
+            if self.path.exists():
+                private_json(self.path)
+            fd, name = tempfile.mkstemp(prefix=".revocations-", dir=self.path.parent)
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(encoded(values) + b"\n")
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(name, self.path)
+                parent = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(parent)
+                finally:
+                    os.close(parent)
+            finally:
+                if os.path.exists(name):
+                    os.unlink(name)
+        self.values = values
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, address, config, relay):
+        self.config, self.relay = config, relay
+        self.slots = threading.BoundedSemaphore(16)
+        super().__init__(address, Handler)
+
+    def service_actions(self):
+        if self.relay.file_store is not None:
+            try:
+                self.relay.file_store.expire_if_due()
+            except (OSError, ValueError):
+                # A damaged file checkpoint must not stop UI control/health.
+                self.relay.audit(
+                    dict(
+                        at=int(time.time()),
+                        event="file_store_cleanup_failed",
+                        device=None,
+                        command=None,
+                    )
+                )
+        # Retention expires even when every client disconnects.
+        with self.relay.condition:
+            self.relay.prune()
+            if self.relay.health_store is not None:
+                self.relay.health_store.sample(
+                    self.relay.epoch, self.relay.status()["devices"], self.relay.clock()
+                )
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            try:
+                request.sendall(
+                    b"HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n"
+                )
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "RtimeMobileControl"
+
+    def setup(self):
+        self.request.settimeout(10)
+        super().setup()
+
+    def log_message(self, *args):
+        pass
+
+    def respond(self, status, data):
+        body = encoded(data)
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        try:
+            require("?" not in self.path and len(self.path) < 100)
+            auth = self.headers.get_all("Authorization", [])
+            require(
+                len(auth) == 1 and auth[0].startswith("Bearer ") and len(auth[0]) < 256,
+                401,
+                "unauthorized",
+            )
+            digest = hashlib.sha256(auth[0][7:].encode()).hexdigest()
+            identity = next(
+                (
+                    i
+                    for i in self.server.config["credentials"]
+                    if hmac.compare_digest(i["sha256"], digest)
+                ),
+                None,
+            )
+            require(identity is not None, 401, "unauthorized")
+            lengths = self.headers.get_all("Content-Length", [])
+            require(
+                len(lengths) == 1
+                and lengths[0].isdigit()
+                and not self.headers.get("Transfer-Encoding")
+            )
+            length = int(lengths[0])
+            require(0 < length <= MAX_BODY, 413, "body_limit")
+            body = self.rfile.read(length)
+            require(len(body) == length)
+            try:
+                value = json.loads(body)
+            except (UnicodeError, ValueError):
+                raise Refused(400, "invalid_json") from None
+            answer = self.server.relay.dispatch(
+                identity["role"], identity.get("device"), self.path, value
+            )
+            self.respond(200, answer)
+        except Refused as error:
+            self.respond(error.status, {"error": error.reason})
+        except (OSError, ConnectionError):
+            pass
+        except (KeyError, TypeError, ValueError):
+            self.respond(400, {"error": "invalid_request"})
+
+
+def load_config(path):
+    config = private_json(path)
+    address = ipaddress.ip_address(config["bind"])
+    require(address.is_loopback or address in ipaddress.ip_network("100.64.0.0/10"))
+    max_identities = config.get("max_identities", 8)
+    require(type(max_identities) is int and max_identities >= 2)
+    identities = config["credentials"]
+    require(isinstance(identities, list) and 2 <= len(identities) <= max_identities)
+    require(len({i["sha256"] for i in identities}) == len(identities))
+    for identity in identities:
+        require(re.fullmatch("[0-9a-f]{64}", identity["sha256"]))
+        require(identity["role"] in {"operator", "device"})
+        if identity["role"] == "device":
+            require(re.fullmatch("[a-z0-9-]{1,32}", identity["device"]))
+    return address, config
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--audit", type=Path, required=True)
+    args = parser.parse_args()
+    address, config = load_config(args.config)
+    identities = config["credentials"]
+    args.audit.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    def audit(event):
+        path = args.audit
+        if path.exists() and path.stat().st_size > 2 * 1024 * 1024:
+            path.replace(path.with_suffix(".previous"))
+        fd = os.open(
+            path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600
+        )
+        try:
+            info = os.fstat(fd)
+            require(info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o600)
+            os.write(fd, encoded(event) + b"\n")
+        finally:
+            os.close(fd)
+
+    revocations = Revocations(args.audit.parent / "revocations.json")
+    health_store = HealthStore(args.audit.parent / "health.sqlite3")
+    server = Server(
+        (str(address), 8794),
+        config,
+        Relay(
+            audit=audit,
+            revocations=revocations,
+            health_store=health_store,
+            file_store=FileInbox(args.audit.parent / "files"),
+            devices={i["device"] for i in identities if i["role"] == "device"},
+        ),
+    )
+    try:
+        server.serve_forever(poll_interval=0.5)
+    finally:
+        server.server_close()
+        health_store.close()
+
+
+if __name__ == "__main__":
+    main()

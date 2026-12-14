@@ -1,0 +1,4 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<resources>
+    <string name="accessibility_description">仅在你开启远控会话后，允许自己的控制端查看所选应用的界面、截图、点击和输入。界面内容经加密连接发送到自有中继服务，不保存界面历史。可以随时在通知或应用内停止。</string>
+</resources>

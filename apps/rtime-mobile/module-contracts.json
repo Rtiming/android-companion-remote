@@ -1,0 +1,54 @@
+{
+  "_license": "SPDX-License-Identifier: AGPL-3.0-only",
+  "_what": "Rtime Mobile 的模块依赖契约。这是 Python 侧 [tool.importlinter] 三契约在移动端的对应物：模块独立性由工具强制，不由口头约定。",
+  "_engine": "scripts/check-mobile-module-contracts.py（纯标准库，不需要 kotlinc，能在没有 Android 工具链的 CI 主机上跑）",
+  "_why_json_not_toml": "最低支持 Python 3.10，没有 tomllib；仓库的 python-floor 门会拦。而且 module.json / shells/*.json / module-submit.json 都是 JSON，注释走 _ 前缀键，保持一致。",
+  "_when_gradle_arrives": "Gradle 工程建起来后本文件不变，改由 build-logic 的约定插件读同一份声明，用 api/implementation 可见性 + 依赖图断言让规则在配置期也判红。见 STRUCTURE.md。",
+
+  "schema_version": 1,
+
+  "meta": {
+    "kernel_package": "rtime.mobile.kernel",
+    "module_package_prefix": "rtime.mobile.module",
+    "layers": ["feature", "adapter"]
+  },
+
+  "contracts": [
+    {
+      "name": "layers-one-way (module > kernel)",
+      "type": "layers",
+      "_why": "设计 4.3 节的依赖方向：上层可以 import 下层，反过来不行。内核一旦 import 了某个模块，「新增模块只增不改」就立刻不成立了。",
+      "layers": ["rtime.mobile.module.*", "rtime.mobile.kernel"],
+      "ignore_imports": []
+    },
+    {
+      "name": "module-independence (modules must not import each other)",
+      "type": "independence",
+      "_why": "设计 4.3 节：feature A 不得 import feature B 的实现，也不得读它的私有表。跨模块只能走 capability / query / action / event，由 Capability Registry 解析。这是「实现层松耦合，能力层可编排」里松耦合那一半的机械保证。",
+      "scope": "rtime.mobile.module.*",
+      "ignore_imports": [],
+      "_ignore_imports_policy": "目前零豁免。将来若确有必须穿越的情形，必须登记到这里让 review 看得见——照抄 Python 侧的做法（唯一合法穿越在 pyproject.toml 里显式列出）。"
+    },
+    {
+      "name": "kernel-is-platform-free (no android.* in kernel)",
+      "type": "forbidden",
+      "_why": "内核是纯 Kotlin/JVM，能在没有 Android 的机器上编译和测试。一旦内核 import 了 android.*，这一层就再也不能脱离模拟器验证协议了。",
+      "source_packages": ["rtime.mobile.kernel"],
+      "forbidden_prefixes": ["android.", "androidx.", "com.google.android."]
+    },
+    {
+      "name": "android-usage-declared",
+      "type": "manifest_consistency",
+      "_why": "防最常见的审核事故：代码里悄悄用了某个平台能力，manifest 却没声明。当前实现的是方向一（代码里出现 android.* 的模块，其 module.json 必须声明 android 段）；方向二要等真有 AndroidManifest.xml 才能对账。",
+      "forbidden_prefixes_requiring_declaration": ["android.", "androidx."]
+    }
+  ],
+
+  "naming": {
+    "directory_from_id": "replace_dot_with_dash",
+    "package_from_id": "replace_dot_and_dash_with_underscore",
+    "required_files": ["module.json", "MODULE.md"],
+    "required_files_when_runnable": ["test/ModuleTests.kt"],
+    "_required_files_when_runnable_why": "status = spike / implemented 的模块必须有自测。不给「先写代码后补测试」留口子。"
+  }
+}

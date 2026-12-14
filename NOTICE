@@ -1,0 +1,19 @@
+android-companion-remote
+Copyright (C) 2026 Rtiming and contributors
+
+Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-only).
+See LICENSE for the full text. Source files carry an SPDX header
+(SPDX-License-Identifier: AGPL-3.0-only).
+
+This project was extracted from a privately maintained personal-assistant
+monorepo; only the remote-control companion, its relay and the operator CLI
+are published here.
+
+Third-party notices
+-------------------
+- Shizuku API (https://github.com/RikkaApps/Shizuku-API), Apache License 2.0.
+  Text: apps/rtime-mobile/modules/adapter/privilege-shizuku/LICENSE.Shizuku-API
+- AndroidX libraries pulled by the Shizuku adapter, Apache License 2.0.
+  Text: apps/rtime-mobile/modules/adapter/privilege-shizuku/LICENSE.AndroidX
+Versions, URLs and SHA-256 hashes are pinned in
+apps/rtime-mobile/modules/adapter/privilege-shizuku/android-dependencies.lock.json.

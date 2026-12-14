@@ -1,0 +1,28 @@
+{
+  "schema_version": "rtime.module/v1alpha1",
+  "id": "remote.ui",
+  "version": "0.4.0-internal",
+  "layer": "adapter",
+  "status": "spike",
+  "extension_tier": "signed_app_release",
+  "runtime": ["android", "jvm"],
+  "distribution": {"internal": "forbidden", "store": "forbidden", "admin_bridge": "allowed"},
+  "provides": ["device.remote.status.query.v1", "device.remote.ui.query.v1", "device.remote.ui.action.v1"],
+  "requires": [],
+  "subscribes": [],
+  "android": {
+    "permissions": ["android.permission.INTERNET", "android.permission.ACCESS_NETWORK_STATE", "android.permission.FOREGROUND_SERVICE", "android.permission.FOREGROUND_SERVICE_SPECIAL_USE", "android.permission.POST_NOTIFICATIONS", "android.permission.WAKE_LOCK", "android.permission.TURN_SCREEN_ON", "android.permission.RECEIVE_BOOT_COMPLETED", "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"],
+    "foreground_service_types": ["specialUse"]
+  },
+  "data": {
+    "sensitivity": "screen-content",
+    "landing_zone": "手机与自托管中继当前owner会话的有界内存；落盘仅执行标记和无正文连接/权限/电量诊断",
+    "schema_ref": "docs/security-model.md",
+    "readable_by": ["owner"],
+    "upload_channel": "HTTPS，设备与控制端独立凭据；角色和本机会话双重检查",
+    "gate": "owner-approved",
+    "owner_approval_ref": "docs/security-model.md",
+    "local_retention": "结果最多2分钟，传输会话最多30分钟并自动轮换；长期启用状态直到owner关闭，无界面历史或动作重放；诊断样本每分钟一次、72小时、最多34568行，不含界面/应用清单/网络地址"
+  },
+  "on_missing_requirement": "refuse_start"
+}
