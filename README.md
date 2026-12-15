@@ -1,4 +1,4 @@
-# Android Companion Remote
+# Android Remote
 
 Self-hosted remote control for **your own** Android phone or tablet, without root and without
 keeping a USB cable or ADB session open. A small companion app connects outbound over HTTPS to a
@@ -63,7 +63,7 @@ notification at any time. Do not use it to monitor anyone else.
 
 ## Status
 
-Version 0.1.0, extracted from a personally used private project. The app UI and most developer
+Version 0.1.0, extracted from a personally used private project. The repository was renamed from `android-companion-remote` in December 2026; configuration and state still live under `~/.config/android-companion-remote` and `~/.local/state/android-companion-remote`. The app UI and most developer
 notes are in Chinese. The internal recording, health and location features of the original
 project are not included. Vendor ROMs differ in background limits; long-term standby and silent
 install have to be verified on each device.
